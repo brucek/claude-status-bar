@@ -102,6 +102,7 @@ final class ToggleView: NSView {
 final class SessionRowView: NSView {
     let id: String
     var onClick: (() -> Void)?
+    var onRightClick: (() -> Void)?
     private let iconView = NSImageView()
     private let spinner = NSProgressIndicator()
     private let nameField = NSTextField(labelWithString: "")
@@ -241,6 +242,7 @@ final class SessionRowView: NSView {
         highlightView.frame = bounds.insetBy(dx: 5, dy: 0)
     }
     override func mouseDown(with event: NSEvent) { onClick?() }
+    override func rightMouseDown(with event: NSEvent) { onRightClick?() }
 }
 
 // Custom view for the same reason as SessionRowView (a trailing-edge icon needs a flexible
@@ -374,6 +376,10 @@ final class StatusController: NSObject, NSMenuDelegate {
     var iconCache: [String: NSImage] = [:]
     var turnLineCache: [String: (mtime: Date?, line: String?)] = [:]
     var desktopRunning = false
+    let desktop = DesktopSessions()   // fork: titles, waiting state and links (DesktopSessions.swift)
+    var waitingCount = 0              // sessions waiting on the person, shown beside the icon
+    let maxWaitingRows = 8            // older ones go in a submenu
+    let rowWidth: Double = 360
 
     let brand = NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1) // #d97757, Anthropic's official "Orange" accent
     let amber = NSColor(srgbRed: 0.95, green: 0.73, blue: 0.18, alpha: 1) // "awaiting permission" yellow dot
@@ -685,7 +691,9 @@ final class StatusController: NSObject, NSMenuDelegate {
         // a prompt/tool fires (started=true). CLI / terminal / editor sessions are launched deliberately,
         // so they surface the moment they start. Any active state counts as started too (and covers
         // pre-upgrade files with no flag).
-        let allOrdered = sessions.values.sorted { $0.ts > $1.ts }   // most-recent first
+        let waiting = waitingRecords(now: now)
+        let waitingIds = Set(waiting.map(\.cliSessionId))
+        let allOrdered = sessions.values.filter { !waitingIds.contains($0.id) }.sorted { $0.ts > $1.ts }   // most-recent first
         let ordered = allOrdered.filter { s in
                 let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
                 let resting = !(eff == "permission" || eff == "thinking" || eff == "tool")
@@ -702,11 +710,12 @@ final class StatusController: NSObject, NSMenuDelegate {
         }
         if visible.isEmpty, let lead = ordered.first { visible = [lead] }   // floor: never empty while alive
 
-        if !visible.isEmpty {
-            menu.addItem(header("Sessions"))
-            for s in visible {
+        let asking = visible.filter { ($0.eff.isEmpty ? effectiveState($0, now: now) : $0.eff) == "permission" }
+        let rest = visible.filter { s in !asking.contains { $0.id == s.id } }
+        func addRows(_ rows: [Session]) {
+            for s in rows {
                 let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
-                let view = SessionRowView(id: s.id, width: CGFloat(uiConfig()["boxWidth"] ?? 300))
+                let view = SessionRowView(id: s.id, width: CGFloat(uiConfig()["boxWidth"] ?? rowWidth))
                 let sid = s.id, ep = s.entrypoint, tp = s.termProgram
                 view.onClick = { [weak self] in menu.cancelTracking(); self?.openSession(sid, entrypoint: ep, termProgram: tp) }
                 configureSessionRow(view, s, eff: eff)
@@ -715,8 +724,18 @@ final class StatusController: NSObject, NSMenuDelegate {
                 menu.addItem(it)
                 sessionMenuItems.append((it, s.id))  // kept so tick() can live-update the timers
             }
+        }
+        if !asking.isEmpty || !waiting.isEmpty {
+            menu.addItem(header("Waiting on you"))
+            addRows(asking)
+            addWaitingRows(waiting, to: menu)
             menu.addItem(.separator())
-        } else if desktopRunning {
+        }
+        if !rest.isEmpty {
+            menu.addItem(header("Sessions"))
+            addRows(rest)
+            menu.addItem(.separator())
+        } else if asking.isEmpty, waiting.isEmpty, desktopRunning {
             // No live session to pin, but the desktop app is up — give a way to jump back in.
             menu.addItem(header("Sessions"))
             let open = NSMenuItem(title: "Open Claude", action: #selector(openClaude), keyEquivalent: "")
@@ -776,29 +795,86 @@ final class StatusController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Version \(currentVersion)", action: nil, keyEquivalent: ""))
         if let latest = UserDefaults.standard.string(forKey: "latestVersion"), versionIsNewer(latest, than: currentVersion) {
-            let width = CGFloat(uiConfig()["boxWidth"] ?? 300)
-            let brewVer = UserDefaults.standard.string(forKey: "brewCaskVersion")
-            if brewManaged {
-                // Silent until the cask catches up (autobump lag): never offer a command that
-                // would report "already up to date".
-                if let bv = brewVer, versionIsNewer(bv, than: currentVersion) {
-                    let title = "Update to \(bv) via brew"
-                    let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                    it.view = CopyRowView(title: title, command: brewUpgradeCommand, width: width)
-                    menu.addItem(it)
-                }
-            } else {
-                let up = NSMenuItem(title: "Update to \(latest)", action: #selector(openLatestRelease), keyEquivalent: "")
-                up.target = self
-                menu.addItem(up)
-                let sw = NSMenuItem(title: "Switch to Homebrew", action: nil, keyEquivalent: "")
-                sw.view = CopyRowView(title: "Switch to Homebrew", command: brewInstallCommand, width: width)
-                menu.addItem(sw)
-            }
+            // Fork: installing an upstream build would replace this one, so only point at the release.
+            let up = NSMenuItem(title: "Original app has version \(latest)", action: #selector(openLatestRelease), keyEquivalent: "")
+            up.target = self
+            menu.addItem(up)
         }
         let q = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         q.target = self
         menu.addItem(q)
+    }
+
+    // MARK: waiting on you (fork)
+
+    var hiddenWaiting: [String: Double] {
+        get { UserDefaults.standard.dictionary(forKey: "hiddenWaiting") as? [String: Double] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "hiddenWaiting") }
+    }
+
+    func waitingRecords(now: Double) -> [DesktopRecord] {
+        // A session that just had a hook event counts as busy until the desktop record catches up.
+        // One resumed in a terminal keeps its own row.
+        let busy = sessions.values.filter { $0.entrypoint != "claude-desktop" || ($0.started && now - $0.ts < 6) || ["permission", "thinking", "tool"].contains($0.eff.isEmpty ? effectiveState($0, now: now) : $0.eff) }
+        return desktop.snapshot.waiting(now: now, busy: Set(busy.map(\.id)), hidden: hiddenWaiting)
+    }
+
+    func addWaitingRows(_ records: [DesktopRecord], to menu: NSMenu) {
+        let cfg = uiConfig()
+        for r in records.prefix(maxWaitingRows) {
+            let v = SessionRowView(id: r.localId, width: CGFloat(cfg["boxWidth"] ?? rowWidth))
+            v.onClick = { [weak self] in menu.cancelTracking(); self?.openRecord(r) }
+            v.onRightClick = { [weak self] in menu.cancelTracking(); self?.hide(r) }
+            let name = waitingName(r)
+            v.configure(icon: symbolImage("circle.fill", tint: brand), iconTint: .labelColor, spinning: false,
+                        name: name, branch: r.detail == name ? "" : r.detail, timer: nil,
+                        pillNormal: nil, pillSelected: nil,
+                        pillInset: CGFloat(cfg["pillInset"] ?? 12), timerGap: CGFloat(cfg["timerGap"] ?? 10))
+            v.toolTip = [name, r.detail == name ? "" : r.detail, "Right-click to take it off this list until it's active again"]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+            let it = NSMenuItem()
+            it.view = v
+            menu.addItem(it)
+        }
+        let older = records.dropFirst(maxWaitingRows)
+        guard !older.isEmpty else { return }
+        let more = NSMenuItem(title: "\(older.count) more", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for r in older {
+            let it = NSMenuItem(title: truncated(waitingName(r), max: 60, keep: 58), action: #selector(openWaitingItem(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = r
+            it.toolTip = r.detail
+            sub.addItem(it)
+        }
+        more.submenu = sub
+        menu.addItem(more)
+    }
+
+    func desktopName(_ s: Session) -> String? {
+        s.entrypoint == "claude-desktop" ? desktop.snapshot.byCLI[s.id]?.name : nil
+    }
+
+    func waitingName(_ r: DesktopRecord) -> String {
+        if let name = r.name { return name }
+        let folder = (r.cwd as NSString).lastPathComponent
+        return folder.isEmpty ? "session" : folder
+    }
+
+    @objc func openWaitingItem(_ sender: NSMenuItem) {
+        if let r = sender.representedObject as? DesktopRecord { openRecord(r) }
+    }
+
+    func openRecord(_ r: DesktopRecord) {
+        guard let url = r.url, NSWorkspace.shared.open(url) else { openClaude(); return }
+    }
+
+    func hide(_ r: DesktopRecord) {
+        // Entries past the age limit can't show again, so drop them here.
+        let cutoff = Date().timeIntervalSince1970 - DesktopSnapshot.waitingMaxAge
+        var h = hiddenWaiting.filter { $0.value > cutoff }
+        h[r.localId] = r.lastActivity
+        hiddenWaiting = h  // the next tick updates the count
     }
 
     func header(_ title: String) -> NSMenuItem {
@@ -809,7 +885,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
 
     func toggleRow(title: String, qualifier: String? = nil, isOn: Bool, onToggle: @escaping (Bool) -> Void) -> NSMenuItem {
-        let width = CGFloat(uiConfig()["boxWidth"] ?? 300), height: CGFloat = 24, leftInset: CGFloat = 14, rightInset: CGFloat = 12
+        let width = CGFloat(uiConfig()["boxWidth"] ?? rowWidth), height: CGFloat = 24, leftInset: CGFloat = 14, rightInset: CGFloat = 12
         let row = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         row.autoresizingMask = [.width]
 
@@ -874,7 +950,8 @@ final class StatusController: NSObject, NSMenuDelegate {
         let now = Date().timeIntervalSince1970
         // Generous cap: the row's pixel truncation does the real limiting now that the name field
         // sizes to the free space; this only guards against pathological strings.
-        let nameMax = Int(cfg["nameMax"] ?? 30)
+        let nameMax = Int(cfg["nameMax"] ?? 80)
+        let titled = desktopName(s) != nil  // the branch only adds noise beside a title
         let working = (eff == "thinking" || eff == "tool") && s.startedAt > 0
         let resting = !(eff == "permission" || eff == "thinking" || eff == "tool")  // the dim caret
         let tag = surfaceTag(s.entrypoint)
@@ -882,7 +959,7 @@ final class StatusController: NSObject, NSMenuDelegate {
                     iconTint: resting ? .tertiaryLabelColor : .labelColor,  // caret dim; spinner matches the name font; amber image ignores tint
                     spinning: (eff == "thinking" || eff == "tool"),
                     name: truncated(sessionName(s), max: nameMax, keep: nameMax),
-                    branch: truncated(s.branch, max: 22, keep: 20),
+                    branch: titled ? "" : truncated(s.branch, max: 22, keep: 20),
                     timer: working ? elapsed(max(0, Int(now - s.startedAt))) : nil,
                     pillNormal: tag.isEmpty ? nil : pillImage(tag),
                     pillSelected: tag.isEmpty ? nil : pillImage(tag, selected: true),
@@ -907,6 +984,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     // Just the repo/cwd (parent-qualified on a name collision); the surface (CLI/APP) renders as a
     // trailing badge instead of inline.
     func sessionName(_ s: Session) -> String {
+        if let name = desktopName(s) { return name }
         if !s.displayName.isEmpty { return s.displayName }
         return s.project.isEmpty ? "session" : s.project
     }
@@ -1037,13 +1115,15 @@ final class StatusController: NSObject, NSMenuDelegate {
         }
     }
 
-    // Row click. Desktop session: raise the Claude app. Focusing the exact conversation isn't
-    // possible; every deep-link route either imports a copy or needs an id the app never exposes
-    // (re-verified 2026-08-08, Claude 1.26832.0 — see the ROADMAP desktop section, issue #58).
+    // Row click. Desktop session (fork): open that exact session through the app's own link, or
+    // just raise the app when its record can't be found.
     // CLI session: bring its terminal APP to the front (zero permission). Targeting the exact
     // window/tab needs a one-time Automation grant, deferred to the opt-in build (issue #19).
     func openSession(_ id: String, entrypoint: String, termProgram: String) {
-        if entrypoint == "claude-desktop" { openClaude(); return }
+        if entrypoint == "claude-desktop" {
+            if let r = desktop.snapshot.byCLI[id] { openRecord(r) } else { openClaude() }
+            return
+        }
         // Map TERM_PROGRAM to a name `open -a` understands; most terminals match verbatim.
         let app: String
         switch termProgram {
@@ -1091,6 +1171,7 @@ final class StatusController: NSObject, NSMenuDelegate {
 
     func tick() {
         checkLifecycle()
+        desktop.refresh()
         reloadSessions()
         evaluate()
         if menuIsOpen { refreshOpenMenuRows() }
@@ -1236,6 +1317,9 @@ final class StatusController: NSObject, NSMenuDelegate {
             }
             sessions[id] = s
         }
+
+        let asking = sessions.values.filter { $0.eff == "permission" }.count
+        waitingCount = asking + waitingRecords(now: now).count
 
         // Surface the single highest-priority session (permission > working > …); ties broken by
         // recency, so within a tier the most recently active session wins.
@@ -1418,6 +1502,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     func applyTitle() {
         guard let button = statusItem.button else { return }
         var text = activeBase
+        if waitingCount > 0 { text = text.isEmpty ? "\(waitingCount)" : "\(waitingCount) · \(text)" }
         if showTimer, startedAt > 0 {
             let clock = elapsed(max(0, Int(Date().timeIntervalSince1970 - startedAt)))
             text = text.isEmpty ? clock : text + "  " + clock

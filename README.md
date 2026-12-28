@@ -108,3 +108,15 @@ This is a free side project; I'm not monetizing it.
 ## License
 
 MIT 
+
+## About this fork
+
+A personal fork of [m1ckc3s/claude-status-bar](https://github.com/m1ckc3s/claude-status-bar) (branch `bruce-threads`), not affiliated with the original or with Anthropic. It adds, for sessions in the Claude desktop app:
+
+- the thread's title instead of its folder name
+- a "Waiting on you" list at the top, with a count beside the icon, that keeps threads whose process has exited (right-click a row to take it off the list)
+- a click that opens that exact thread
+
+This reads the desktop app's own session files and uses its session links. Neither is documented, so a Claude update can break them; rows then fall back to the original behavior. The code is in `Sources/DesktopSessions.swift` plus the parts of `Sources/main.swift` marked "fork".
+
+To take upstream changes: `git fetch upstream && git merge upstream/main`, then `tests/run-swift.sh`, `node --test tests/*.js` and `./build.sh`.
