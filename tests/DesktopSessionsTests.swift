@@ -67,6 +67,31 @@ import Foundation
         check(d.scan().byCLI["cli-1"]?.title == "Renamed", "picks up changes")
         try fm.removeItem(at: file)
         check(d.scan().byCLI.isEmpty, "removed records go away")
+
+        let folder = root.appendingPathComponent("transcripts/-some-folder")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let link = "code/project/chan_01AbCdEf?thread=cmsg_01GhIjKl"
+        func md(_ path: String) -> String { "é [project thread](https://claude.ai/\(path))" }
+        func line(_ text: String, type: String = "prompt_snapshot") throws -> String {
+            let o: [String: Any] = ["type": "attachment", "attachment": ["type": type, "systemPrompt": ["intro", text]]]
+            return String(decoding: try JSONSerialization.data(withJSONObject: o), as: UTF8.self) + "\n"
+        }
+        func write(_ s: String) throws { try Data(s.utf8).write(to: folder.appendingPathComponent("cli-1.jsonl")) }
+        func opened(_ extra: [String: Any] = ["remoteControlSpawn": ["projectThreadChild": true]]) -> String? {
+            rec(1, extra).projectURL(transcripts: folder.deletingLastPathComponent())?.absoluteString
+        }
+        check(opened() == nil, "no transcript: no project link")
+        let quoted = try line(md("code/project/chan_01Other?thread=cmsg_01Other"), type: "message")
+        try write(quoted + line(md(link)))
+        check(opened() == "claude://claude.ai/" + link, "project link, not one quoted in a message")
+        check(opened([:]) == nil, "a thread outside a project keeps its own link")
+        check(opened(["remoteControlSpawn": ["projectThreadChild": true], "cliSessionId": "../cli-1"]) == nil, "odd session ids are rejected")
+        try write(line("see https://claude.ai/" + link))
+        check(opened() == nil, "other links in the instructions are ignored")
+        try write(String(line(md(link)).dropLast(12)))
+        check(opened() == nil, "a cut-off line is ignored")
+        try fm.removeItem(at: folder.appendingPathComponent("cli-1.jsonl"))
+        check(mkfifo(folder.appendingPathComponent("cli-1.jsonl").path, 0o600) == 0 && opened() == nil, "a pipe doesn't hang the menu")
         exit(failures == 0 ? 0 : 1)
     }
 }

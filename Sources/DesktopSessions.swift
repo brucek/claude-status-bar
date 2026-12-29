@@ -13,6 +13,7 @@ struct DesktopRecord: Equatable {
     let blocked: Bool          // the last turn ended waiting on the person
     let archived: Bool
     let lastActivity: Double   // unix seconds
+    let inProject: Bool        // started by a project, as one of its threads
 
     init?(json o: [String: Any]) {
         guard let local = o["sessionId"] as? String, Self.isLocalId(local) else { return nil }
@@ -22,6 +23,7 @@ struct DesktopRecord: Equatable {
         cwd = o["cwd"] as? String ?? ""
         archived = o["isArchived"] as? Bool ?? true  // unknown: keep it out of the waiting list
         lastActivity = ((o["lastActivityAt"] as? NSNumber)?.doubleValue ?? 0) / 1000
+        inProject = (o["remoteControlSpawn"] as? [String: Any])?["projectThreadChild"] as? Bool ?? false
         let summary = o["postTurnSummary"] as? [String: Any] ?? [:]
         detail = Self.oneLine(summary["status_detail"] as? String)
         // The summary is written shortly after a turn ends; until then it describes the turn before.
@@ -38,6 +40,42 @@ struct DesktopRecord: Equatable {
     }
 
     var url: URL? { URL(string: "claude://claude.ai/epitaxy/" + localId) }
+
+    // Opens the project with this thread beside its chat; nil if the thread has no project or its ids
+    // can't be found. The record doesn't hold them, but the session's own instructions, saved near the
+    // start of its transcript, include the thread's web link. Read on click only.
+    func projectURL(transcripts: URL = FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent(".claude/projects")) -> URL? {
+        guard inProject, cliSessionId.range(of: "^[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil,
+              let folders = try? FileManager.default.contentsOfDirectory(at: transcripts, includingPropertiesForKeys: nil)
+        else { return nil }
+        for folder in folders {
+            let file = folder.appendingPathComponent(cliSessionId + ".jsonl")
+            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  let h = try? FileHandle(forReadingFrom: file) else { continue }
+            defer { try? h.close() }
+            if let head = try? h.read(upToCount: 4 << 20), let path = Self.projectPath(in: head) {
+                return URL(string: "claude://claude.ai/" + path)
+            }
+        }
+        return nil
+    }
+
+    // Only the saved instructions count: messages and tool output can quote other threads' links.
+    // A line cut off by the read limit isn't valid JSON, so it is skipped.
+    static func projectPath(in transcript: Data) -> String? {
+        let marker = Data("\"prompt_snapshot\"".utf8)
+        let link = "(?<=\\[project thread\\]\\(https://claude\\.ai/)code/project/chan_[A-Za-z0-9]{6,120}\\?thread=cmsg_[A-Za-z0-9]{6,120}(?=\\))"
+        for line in transcript.split(separator: 0x0A) where line.range(of: marker) != nil {
+            guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let a = o["attachment"] as? [String: Any], a["type"] as? String == "prompt_snapshot",
+                  let prompt = a["systemPrompt"] as? [String] else { continue }
+            for text in prompt {
+                if let r = text.range(of: link, options: .regularExpression) { return String(text[r]) }
+            }
+        }
+        return nil
+    }
 
     static func isLocalId(_ s: String) -> Bool {
         s.range(of: "^local_[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil

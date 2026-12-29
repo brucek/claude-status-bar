@@ -115,8 +115,8 @@ A personal fork of [m1ckc3s/claude-status-bar](https://github.com/m1ckc3s/claude
 
 - the thread's title instead of its folder name
 - a "Waiting on you" list at the top, with a count beside the icon, that keeps threads whose process has exited (right-click a row to take it off the list)
-- a click that opens that exact thread
+- a click that opens that exact thread, inside its project (project chat with the thread beside it) if it belongs to one
 
-This reads the desktop app's own session files and uses its session links. Neither is documented, so a Claude update can break them; rows then fall back to the original behavior. The code is in `Sources/DesktopSessions.swift` plus the parts of `Sources/main.swift` marked "fork".
+This reads the desktop app's own session files and uses its session and project links. When you click a project's thread, it also reads the start of that session's transcript in `~/.claude/projects`, to find the project's id. Nothing leaves your Mac. Neither is documented, so a Claude update can break them; rows then fall back to the original behavior. The code is in `Sources/DesktopSessions.swift` plus the parts of `Sources/main.swift` marked "fork".
 
 To take upstream changes: `git fetch upstream && git merge upstream/main`, then `tests/run-swift.sh`, `node --test tests/*.js` and `./build.sh`.

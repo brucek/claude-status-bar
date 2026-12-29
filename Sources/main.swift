@@ -866,7 +866,7 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
 
     func openRecord(_ r: DesktopRecord) {
-        guard let url = r.url, NSWorkspace.shared.open(url) else { openClaude(); return }
+        guard let url = r.projectURL() ?? r.url, NSWorkspace.shared.open(url) else { openClaude(); return }
     }
 
     func hide(_ r: DesktopRecord) {
