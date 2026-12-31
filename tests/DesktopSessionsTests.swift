@@ -92,6 +92,116 @@ import Foundation
         check(opened() == nil, "a cut-off line is ignored")
         try fm.removeItem(at: folder.appendingPathComponent("cli-1.jsonl"))
         check(mkfifo(folder.appendingPathComponent("cli-1.jsonl").path, 0o600) == 0 && opened() == nil, "a pipe doesn't hang the menu")
+        try threadLogs()
         exit(failures == 0 ? 0 : 1)
+    }
+
+    // Lines as the transcripts have them.
+    static func obj(_ o: [String: Any]) -> String {
+        String(decoding: try! JSONSerialization.data(withJSONObject: o, options: .withoutEscapingSlashes), as: UTF8.self) + "\n"
+    }
+    static func call(_ tool: String, _ input: [String: Any] = [:], id: String = "t") -> String {
+        obj(["type": "assistant", "message": ["content": [["type": "tool_use", "id": id, "name": "mcp__hearthbot__" + tool, "input": input]]]])
+    }
+    static func result(_ id: String = "t", error: Bool = false) -> String {
+        obj(["type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": id, "is_error": error, "content": "ok"]]]])
+    }
+    static func user(_ text: String) -> String { obj(["type": "user", "message": ["content": text]]) }
+    static func thread(_ id: String) -> String {
+        obj(["type": "attachment", "attachment": ["type": "prompt_snapshot", "systemPrompt":
+            ["[project thread](https://claude.ai/code/project/chan_01AbCdEf?thread=cmsg_\(id))"]]])
+    }
+
+    static func threadLogs() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let records = root.appendingPathComponent("r/org/account"), folder = root.appendingPathComponent("t/-folder")
+        try fm.createDirectory(at: records, withIntermediateDirectories: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let child: [String: Any] = ["remoteControlSpawn": ["projectThreadChild": true]]
+        func add(_ n: Int, status: String = "completed", age: Double = 60, _ log: String?, _ extra: [String: Any]? = nil) throws {
+            try JSONSerialization.data(withJSONObject: json(n, status: status, age: age, extra ?? child))
+                .write(to: records.appendingPathComponent("local_\(n).json"))
+            if let log { try Data(log.utf8).write(to: folder.appendingPathComponent("cli-\(n).jsonl")) }
+        }
+        let post = call("post_message", ["text": "hi"], id: "p") + result("p")
+        let resolve = call("set_thread_resolved", ["resolved": true]) + result()
+        let wake = user("<wake reason=\"mention\"><message trust=\"principal\">hi</message></wake>")
+        let d = DesktopSessions(root: root.appendingPathComponent("r"), transcripts: root.appendingPathComponent("t"))
+        func idle() -> [String] { d.scan().idle(now: now, busy: [], hidden: [:]).map(\.localId) }
+        func waiting() -> [String] { d.scan().waiting(now: now, busy: [], hidden: [:]).map(\.localId) }
+        func one(_ log: String?, status: String = "completed", age: Double = 60, _ extra: [String: Any]? = nil) throws -> Bool {
+            try add(1, status: status, age: age, log, extra)
+            defer { try? fm.removeItem(at: records.appendingPathComponent("local_1.json"))
+                    try? fm.removeItem(at: folder.appendingPathComponent("cli-1.jsonl")); _ = d.scan() }
+            return idle() == ["local_1"]
+        }
+        check(try one(post), "a finished, unresolved thread is idle")
+        check(try one(post, status: "review_ready"), "so is one ready for review")
+        check(try one(post, ["lastAssistantUuid": "newer"].merging(child) { $1 }), "so is one without a current summary")
+        check(try one(post, age: 20 * 86400), "older threads stay")
+        check(try !one(post, age: 31 * 86400), "month-old threads drop off")
+        check(try !one(post, status: "blocked"), "a waiting thread isn't listed twice")
+        check(try !one(post, [:]), "sessions outside a project aren't listed")
+        check(try !one(post, ["isArchived": true].merging(child) { $1 }), "archived threads aren't idle")
+        check(try !one(nil), "no transcript: not listed")
+        check(try !one(user("work")), "helpers that never wrote to the person aren't listed")
+        check(try !one(call("post_message") + result(error: true)), "a failed message doesn't count")
+        check(try !one(post.replacingOccurrences(of: "hearthbot", with: "chat")), "another service's message doesn't count")
+        check(try !one(post + resolve), "resolved threads aren't listed")
+        check(try one(post + call("set_thread_resolved", ["resolved": true]) + result(error: true)), "a failed resolve doesn't count")
+        check(try one(post + resolve + wake), "a message reopens a thread")
+        check(try one(post + resolve + user("<relay from=\"coordinator\">hi</relay>")), "so does a relayed one")
+        check(try one(post + resolve + obj(["type": "attachment", "attachment": ["type": "queued_command", "prompt": "<relay from=\"x\">hi</relay>"]])), "and one sent mid-turn")
+        check(try !one(post + resolve + user("<wake reason=\"external-event\"><event/></wake>")), "other events don't")
+        check(try !one(post + resolve + user("quoting <relay from=")), "nor does quoted text")
+        check(try one(post + resolve + call("set_thread_resolved", ["resolved": false]) + result()), "reopened by Claude")
+
+        try add(1, post)
+        check(idle() == ["local_1"], "listed before it is resolved")
+        let file = folder.appendingPathComponent("cli-1.jsonl")
+        let half = resolve.index(resolve.endIndex, offsetBy: -20)
+        try Data((post + resolve[..<half]).utf8).write(to: file)
+        check(idle() == ["local_1"], "a half-written line waits")
+        try Data((post + resolve).utf8).write(to: file)
+        check(idle().isEmpty, "and is read once complete")
+        try Data(post.utf8).write(to: file)
+        check(idle() == ["local_1"], "a rewritten transcript is read again")
+        try fm.moveItem(at: folder, to: root.appendingPathComponent("t/-moved"))
+        _ = d.scan()
+        check(idle() == ["local_1"], "a moved transcript is found again")
+        try fm.moveItem(at: root.appendingPathComponent("t/-moved"), to: folder)
+
+        try add(1, age: 10, thread("01SameSame") + post)
+        try add(2, age: 90, thread("01SameSame") + post)
+        try add(3, status: "blocked", age: 95, thread("01SameSame") + post)
+        try add(4, age: 5, thread("01SameSame"))
+        try add(5, status: "blocked", age: 6, thread("01SameSame"))
+        _ = d.scan()
+        check(idle() == ["local_1"], "one row per thread, from its newest session")
+        check(waiting() == ["local_5"], "an earlier session of a thread isn't waiting; a newer helper can be")
+        try add(1, age: 10, thread("01SameSame") + post + resolve)
+        check(idle().isEmpty, "resolved in the newest session, resolved in all")
+        try add(1, age: 10, thread("01SameSame") + post)
+        check(idle() == ["local_1"], "rewritten again")
+        try add(7, age: 8, thread("01SameSame") + resolve)
+        check(idle().isEmpty, "resolved by a newer session that wrote nothing")
+        check(d.scan().byCLI["cli-1"]?.projectURL()?.absoluteString == "claude://claude.ai/code/project/chan_01AbCdEf?thread=cmsg_01SameSame", "the link comes from the scan")
+
+        try add(7, age: 8, thread("01SameSame") + resolve, ["isArchived": true].merging(child) { $1 })
+        check(idle().isEmpty, "also when that session is archived")
+        try add(1, age: 10, thread("01SameSame") + post + resolve)
+        try add(7, age: 8, thread("01SameSame") + call("set_thread_resolved", ["resolved": false]) + result())
+        check(idle() == ["local_7"], "reopened by a newer session")
+        try add(7, age: 8, thread("01SameSame") + resolve)
+
+        try add(8, age: 50, nil)
+        check(idle().isEmpty, "a transcript that isn't there yet")
+        try Data(post.utf8).write(to: folder.appendingPathComponent("cli-8.jsonl"))
+        check(d.scan(now: Date().addingTimeInterval(61)).idle(now: now, busy: [], hidden: [:]).map(\.localId) == ["local_8"], "is looked for again")
+
+        try add(6, status: "blocked", post + resolve)
+        check(waiting() == ["local_5"], "resolved threads aren't waiting")
     }
 }

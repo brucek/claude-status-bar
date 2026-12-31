@@ -692,7 +692,8 @@ final class StatusController: NSObject, NSMenuDelegate {
         // so they surface the moment they start. Any active state counts as started too (and covers
         // pre-upgrade files with no flag).
         let waiting = waitingRecords(now: now)
-        let waitingIds = Set(waiting.map(\.cliSessionId))
+        let idle = idleRecords(now: now)
+        let waitingIds = Set((waiting + idle).map(\.cliSessionId))
         let allOrdered = sessions.values.filter { !waitingIds.contains($0.id) }.sorted { $0.ts > $1.ts }   // most-recent first
         let ordered = allOrdered.filter { s in
                 let eff = s.eff.isEmpty ? effectiveState(s, now: now) : s.eff
@@ -728,19 +729,25 @@ final class StatusController: NSObject, NSMenuDelegate {
         if !asking.isEmpty || !waiting.isEmpty {
             menu.addItem(header("Waiting on you"))
             addRows(asking)
-            addWaitingRows(waiting, to: menu)
+            addRecordRows(waiting, to: menu, idle: false)
             menu.addItem(.separator())
         }
         if !rest.isEmpty {
             menu.addItem(header("Sessions"))
             addRows(rest)
             menu.addItem(.separator())
-        } else if asking.isEmpty, waiting.isEmpty, desktopRunning {
+        } else if asking.isEmpty, waiting.isEmpty, idle.isEmpty, desktopRunning {
             // No live session to pin, but the desktop app is up — give a way to jump back in.
             menu.addItem(header("Sessions"))
             let open = NSMenuItem(title: "Open Claude", action: #selector(openClaude), keyEquivalent: "")
             open.target = self
             menu.addItem(open)
+            menu.addItem(.separator())
+        }
+
+        if !idle.isEmpty {
+            menu.addItem(header("Idle threads (\(idle.count))"))
+            addRecordRows(idle, to: menu, idle: true)
             menu.addItem(.separator())
         }
 
@@ -813,21 +820,30 @@ final class StatusController: NSObject, NSMenuDelegate {
     }
 
     func waitingRecords(now: Double) -> [DesktopRecord] {
+        desktop.snapshot.waiting(now: now, busy: busyIds(now: now), hidden: hiddenWaiting)
+    }
+
+    func idleRecords(now: Double) -> [DesktopRecord] {
+        desktop.snapshot.idle(now: now, busy: busyIds(now: now), hidden: hiddenWaiting)
+    }
+
+    func busyIds(now: Double) -> Set<String> {
         // A session that just had a hook event counts as busy until the desktop record catches up.
         // One resumed in a terminal keeps its own row.
         let busy = sessions.values.filter { $0.entrypoint != "claude-desktop" || ($0.started && now - $0.ts < 6) || ["permission", "thinking", "tool"].contains($0.eff.isEmpty ? effectiveState($0, now: now) : $0.eff) }
-        return desktop.snapshot.waiting(now: now, busy: Set(busy.map(\.id)), hidden: hiddenWaiting)
+        return Set(busy.map(\.id))
     }
 
-    func addWaitingRows(_ records: [DesktopRecord], to menu: NSMenu) {
+    func addRecordRows(_ records: [DesktopRecord], to menu: NSMenu, idle: Bool) {
         let cfg = uiConfig()
         for r in records.prefix(maxWaitingRows) {
             let v = SessionRowView(id: r.localId, width: CGFloat(cfg["boxWidth"] ?? rowWidth))
             v.onClick = { [weak self] in menu.cancelTracking(); self?.openRecord(r) }
             v.onRightClick = { [weak self] in menu.cancelTracking(); self?.hide(r) }
             let name = waitingName(r)
-            v.configure(icon: symbolImage("circle.fill", tint: brand), iconTint: .labelColor, spinning: false,
-                        name: name, branch: r.detail == name ? "" : r.detail, timer: nil,
+            v.configure(icon: idle ? symbolImage("circle") : symbolImage("circle.fill", tint: brand),
+                        iconTint: idle ? .secondaryLabelColor : .labelColor, spinning: false,
+                        name: name, branch: r.detail == name ? "" : r.detail, timer: idle ? age(of: r) : nil,
                         pillNormal: nil, pillSelected: nil,
                         pillInset: CGFloat(cfg["pillInset"] ?? 12), timerGap: CGFloat(cfg["timerGap"] ?? 10))
             v.toolTip = [name, r.detail == name ? "" : r.detail, "Right-click to take it off this list until it's active again"]
@@ -841,7 +857,7 @@ final class StatusController: NSObject, NSMenuDelegate {
         let more = NSMenuItem(title: "\(older.count) more", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for r in older {
-            let it = NSMenuItem(title: truncated(waitingName(r), max: 60, keep: 58), action: #selector(openWaitingItem(_:)), keyEquivalent: "")
+            let it = NSMenuItem(title: truncated(waitingName(r), max: 60, keep: 58) + (idle ? "  (\(age(of: r)))" : ""), action: #selector(openWaitingItem(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = r
             it.toolTip = r.detail
@@ -849,6 +865,11 @@ final class StatusController: NSObject, NSMenuDelegate {
         }
         more.submenu = sub
         menu.addItem(more)
+    }
+
+    func age(of r: DesktopRecord) -> String {
+        let s = max(0, Int(Date().timeIntervalSince1970 - r.lastActivity))
+        return s < 3600 ? "\(s / 60)m" : s < 86400 ? "\(s / 3600)h" : "\(s / 86400)d"
     }
 
     func desktopName(_ s: Session) -> String? {
@@ -871,7 +892,7 @@ final class StatusController: NSObject, NSMenuDelegate {
 
     func hide(_ r: DesktopRecord) {
         // Entries past the age limit can't show again, so drop them here.
-        let cutoff = Date().timeIntervalSince1970 - DesktopSnapshot.waitingMaxAge
+        let cutoff = Date().timeIntervalSince1970 - DesktopSnapshot.idleMaxAge
         var h = hiddenWaiting.filter { $0.value > cutoff }
         h[r.localId] = r.lastActivity
         hiddenWaiting = h  // the next tick updates the count
